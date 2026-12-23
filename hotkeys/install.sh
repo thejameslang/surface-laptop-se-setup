@@ -14,26 +14,13 @@ SRC="$(dirname "$(readlink -f "$0")")/dkms"
 V=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' "$SRC/dkms.conf")
 KERNEL=$(uname -r)
 
-# Print the command that installs headers matching the kernel packages in use,
-# or nothing on a system without dpkg. Ubuntu and Mint can run either the plain
-# or the HWE kernel, and the headers metapackage has to match
-# (linux-image-generic-hwe-24.04 needs linux-headers-generic-hwe-24.04). The
-# metapackage only pulls in headers for the newest installed kernel, so the
-# running kernel's own headers are named too, in case it isn't the newest.
+# Print the command that installs headers for the running kernel, or nothing
+# if the kernel's package can't be identified. Arch kernels name their package
+# in a pkgbase file (linux-omarchy, linux, linux-lts, ...).
 headers_hint() {
-	local pkg=
-	command -v dpkg-query >/dev/null || return 0
-	# shellcheck disable=SC2016  # ${...} is dpkg-query's format, not ours
-	pkg=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-image-generic-hwe-*' 2>/dev/null |
-		awk '$1 == "ii" { print $2; exit }')
-	if [ -n "$pkg" ]; then
-		echo "sudo apt install linux-headers-$KERNEL linux-headers-${pkg#linux-image-}"
-	elif dpkg-query -W -f='${db:Status-Abbrev}\n' linux-image-generic 2>/dev/null | grep -q '^ii'; then
-		echo "sudo apt install linux-headers-$KERNEL linux-headers-generic"
-	elif dpkg-query -W -f='${db:Status-Abbrev}\n' linux-image-amd64 2>/dev/null | grep -q '^ii'; then
-		echo "sudo apt install linux-headers-$KERNEL linux-headers-amd64"
-	else
-		echo "sudo apt install linux-headers-$KERNEL"
+	local base=/usr/lib/modules/$KERNEL/pkgbase
+	if [ -r "$base" ]; then
+		echo "sudo pacman -S --needed $(cat "$base")-headers"
 	fi
 }
 
@@ -41,14 +28,21 @@ headers_hint() {
 [ "$(id -u)" -eq 0 ] || { echo "Run with sudo."; exit 1; }
 [ -n "$V" ] || { echo "Could not read PACKAGE_VERSION from $SRC/dkms.conf."; exit 1; }
 command -v dkms >/dev/null || { echo "Install dkms and kernel headers first (setup.sh does this for you)."; exit 1; }
+# After a kernel update, pacman removes the running kernel's modules.
+[ -d "/lib/modules/$KERNEL" ] || {
+	echo "The running kernel ($KERNEL) is no longer installed, most likely because of a"
+	echo "kernel update. Reboot, then run this again."
+	exit 1
+}
 KBUILD="/lib/modules/$KERNEL/build"
 [ -d "$KBUILD" ] || {
 	echo "No kernel headers for the running kernel ($KERNEL): $KBUILD is missing."
 	hint=$(headers_hint)
 	if [ -n "$hint" ]; then
 		echo "Install them with: $hint"
+		echo "If that installs headers for a newer kernel, run 'omarchy update' and reboot first."
 	else
-		echo "Install the kernel headers for your distro."
+		echo "Install the headers package that matches your kernel."
 	fi
 	echo "Then run this again."
 	exit 1

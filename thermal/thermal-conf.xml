@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<!--
+  Surface Laptop SE: the firmware cuts power when the CPU package reaches
+  about 86-88 C, but it gives Linux no usable trip points, so thermald would
+  only act near 105 C. Start throttling at 75 C instead.
+
+  thermald logs "XML zone: invalid sensor type []" when it reads this file.
+  The limit works anyway; this exact file is what the stress test passed with.
+-->
+<ThermalConfiguration>
+  <Platform>
+    <Name>Surface Laptop SE passive limit</Name>
+    <ProductName>Surface Laptop SE</ProductName>
+    <Preference>QUIET</Preference>
+    <ThermalZones>
+      <ThermalZone>
+        <Type>cpu</Type>
+        <TripPoints>
+          <TripPoint>
+            <Temperature>75000</Temperature>
+            <type>passive</type>
+          </TripPoint>
+        </TripPoints>
+      </ThermalZone>
+    </ThermalZones>
+  </Platform>
+</ThermalConfiguration>

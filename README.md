@@ -1,11 +1,13 @@
-# Surface Laptop SE setup for Linux
+# Surface Laptop SE setup for Omarchy
 
-One script that sets up a Microsoft Surface Laptop SE on Linux:
+One script to run on a fresh [Omarchy](https://omarchy.org/) install on a
+Microsoft Surface Laptop SE:
 
-- **Thermal fix:** turns Intel turbo boost off, now and at every boot. The
-  laptop has no fan, and with turbo on it overheats.
+- **Thermal fix:** tells `thermald` to start throttling at 75 °C. The laptop
+  has no fan, and without this its firmware cuts the power under heavy load.
 - **Hotkeys:** installs a small kernel driver (with DKMS) that makes the
-  volume, brightness and power keys work.
+  volume, brightness and power keys work, and binds the Search key to the app
+  launcher.
 
 ## Install
 
@@ -15,60 +17,89 @@ cd surface-laptop-se-setup
 sudo bash setup.sh
 ```
 
-It works on Debian-based distros (Linux Mint, Ubuntu, Pop!_OS, Debian, LMDE)
-and needs kernel 6.7 or newer for the hotkeys. It was tested on Linux Mint
-22.3.
+It was tested on Omarchy with kernel 7.3 and Secure Boot off. It should work
+on other Arch-based systems, apart from the Search key binding, which is
+Omarchy's. The hotkey driver needs kernel 6.7 or newer.
 
-The script installs what it needs (`dkms`, the kernel headers that match your
-kernel, `sysfsutils`, `lm-sensors`), applies both fixes and prints a summary.
-The two fixes are independent: if one fails, the other is still applied. You
-can run it again at any time.
+The script installs what it needs (`thermald`, `lm_sensors`, `dkms` and the
+headers for your kernel; Omarchy ships most of these already), applies both
+fixes and prints a summary. The two fixes are independent: if one fails, the
+other is still applied. You can run it again at any time.
 
 | Option | What it does |
 |---|---|
-| `--thermal-only` | Only turn turbo boost off |
-| `--hotkeys-only` | Only install the hotkey driver |
+| `--thermal-only` | Only set the `thermald` limit |
+| `--hotkeys-only` | Only install the hotkey driver and bind the Search key |
 | `--force` | Run even if the firmware doesn't report a Surface Laptop SE |
 
 ### With Secure Boot on
 
-The hotkey driver has to be signed with a Machine Owner Key (MOK) that you
-enrol once. If the driver can't load because of this, the script prints the
-exact command for your key. It looks like this:
+This is untested. The hotkey driver would have to be signed with a key the
+firmware trusts. DKMS signs it with `/var/lib/dkms/mok.pub`; with `mokutil`
+installed, the script tells you whether that key is enrolled and how to enrol
+it. The thermal fix doesn't depend on Secure Boot.
 
-```sh
-sudo mokutil --import /var/lib/shim-signed/mok/MOK.der
-```
+## Why the thermal fix is needed
 
-Set a one-time password when asked and reboot. On the blue MOK Manager screen
-choose **Enroll MOK → Continue → Yes** and enter that password. The driver
-then loads by itself at every boot, so you don't need to run the script again.
+The firmware cuts the power when the CPU reaches about 86–88 °C, and shows a
+thermometer symbol if you turn the laptop straight back on. It gives Linux no
+usable trip points, so `thermald` would only act near the CPU's own 105 °C
+limit, which the laptop never reaches.
 
-The thermal fix doesn't depend on Secure Boot.
+These are 15-minute runs of `thermal/stress-test.sh` (all CPU cores plus the
+graphics chip) on Omarchy:
+
+| | No fix | Turbo boost off | `thermald` limit at 75 °C |
+|---|---|---|---|
+| Result | Shut down at 4 min 43 s | Shut down at 7 min 11 s | Ran the full 15 minutes |
+| CPU temperature | 86–88 °C at the end | 84–86 °C at the end | Held at 74–76 °C, peak 78 °C |
+| CPU speed under load | about 1890 MHz | 1094 MHz | about 1400 MHz |
+
+Turning turbo boost off, which an earlier version of this repo did, isn't
+enough: it slows the CPU cores but not the graphics chip in the same package.
+`thermald` lowers the power limit of the whole package instead (from 10 W to
+5–7 W while hot), and only while it's hot, so the laptop runs at full speed
+the rest of the time.
+
+Lighter loads never got near the limit. Minecraft Java ran at about 71 °C.
 
 ## Check that it worked
 
 ```sh
-cat /sys/devices/system/cpu/intel_pstate/no_turbo   # 1 means turbo is off
-sudo dkms status surface_laptop_se_buttons          # should say "installed"
-sensors                                             # temperatures
+systemctl is-active thermald                 # active
+journalctl -u thermald -b | grep 'config'    # Using config file /etc/thermald/thermal-conf.xml
+sudo dkms status surface_laptop_se_buttons   # should say "installed"
+sensors                                      # temperatures
 ```
 
-Check `no_turbo` again after a reboot to confirm the setting persists.
+`thermald` also logs `XML zone: invalid sensor type []` when it reads the
+config. The limit works anyway.
+
+To test the thermal fix under load:
+
+```sh
+sudo pacman -S --needed stress-ng glmark2
+bash thermal/stress-test.sh        # 15 minutes; or pass a number of minutes
+```
+
+It logs temperatures to `~/.cache/thermal-test/` and stops by itself if the
+CPU reaches 83 °C, so a failing fix doesn't cut the power. Save your work
+first anyway.
 
 ## What it changes
 
 | Change | Where |
 |---|---|
-| Turbo off at boot | A `devices/system/cpu/intel_pstate/no_turbo = 1` line in `/etc/sysfs.conf`, applied by `sysfsutils` |
+| `thermald` limit | `/etc/thermald/thermal-conf.xml` (an existing, different file is kept as `thermal-conf.xml.bak.<time>`) |
 | Hotkey driver | `/usr/src/surface_laptop_se_buttons-0.4`, built and installed by DKMS, rebuilt on every kernel update |
+| Search key | One `o.bind("XF86Search", ...)` line at the end of `~/.config/hypr/bindings.lua`, unless the file already mentions `XF86Search` |
 
 ## Uninstall
 
 ```sh
-# Turbo back on
-sudo sed -i '/intel_pstate\/no_turbo/d' /etc/sysfs.conf
-echo 0 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo
+# thermald limit
+sudo rm /etc/thermald/thermal-conf.xml
+sudo systemctl restart thermald
 
 # Hotkey driver
 sudo modprobe -r surface_laptop_se_buttons
@@ -76,23 +107,28 @@ sudo dkms remove -m surface_laptop_se_buttons -v 0.4 --all
 sudo rm -rf /usr/src/surface_laptop_se_buttons-0.4
 ```
 
+Remove the Search key line from `~/.config/hypr/bindings.lua` by hand.
+
 Remove the hotkey driver once you run a kernel whose own `surfacepro3_button`
 driver supports the Laptop SE. Both match the same device, so you don't want
 both.
 
 ## Notes
 
-- **Search key:** it already works in the kernel as `XF86Search`. Bind it in
-  your desktop's keyboard shortcut settings.
 - **Wake from sleep:** only the Power key wakes the laptop. Volume and
   brightness presses are ignored while it's asleep, so it doesn't wake up in a
   bag.
+- **Battery:** treat the last 5% as empty. The gauge can jump from 3% to 0%,
+  and the battery then cuts out before the system's clean shutdown at 2%.
+  Omarchy's only warning is one 30-second notification at 10%.
 
 ## Files
 
 | Path | What it is |
 |---|---|
-| `setup.sh` | The one script: installs packages, applies the thermal fix, runs the hotkey installer |
+| `setup.sh` | The one script: installs packages, applies the thermal fix, runs the hotkey installer, binds the Search key |
+| `thermal/thermal-conf.xml` | The `thermald` config with the 75 °C limit |
+| `thermal/stress-test.sh` | CPU and graphics stress test with temperature logging |
 | `hotkeys/install.sh` | DKMS installer and upgrader for the driver |
 | `hotkeys/dkms/` | Driver source, `Makefile`, `dkms.conf` |
 

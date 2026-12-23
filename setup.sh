@@ -1,24 +1,24 @@
 #!/bin/bash
-# One-step Linux setup for the Microsoft Surface Laptop SE:
+# One-step setup for a Microsoft Surface Laptop SE on a fresh Omarchy install:
 #
-#   1. Thermal fix: turns Intel turbo boost off now and at every boot, so the
-#      fanless laptop stops overheating.
+#   1. Thermal fix: tells thermald to start throttling at 75 C, so the fanless
+#      laptop slows down under heavy load instead of having its firmware cut
+#      the power.
 #   2. Hotkeys: installs the DKMS driver that makes the volume, brightness and
-#      power keys work.
+#      power keys work, and binds the Search key to the app launcher.
 #
 # Usage: sudo bash setup.sh [--thermal-only | --hotkeys-only] [--force]
 #
-# For Debian-based distros (Linux Mint, Ubuntu, Pop!_OS, Debian, LMDE). Safe to
-# run again: it replaces its own settings instead of adding to them. The two
-# steps are independent, so if one fails the other is still applied, and the
-# summary at the end says which is which.
+# For Omarchy (and other Arch-based systems with pacman). Safe to run again.
+# The two steps are independent, so if one fails the other is still applied,
+# and the summary at the end says which is which.
 
 HERE="$(dirname "$(readlink -f "$0")")"
 KERNEL=$(uname -r)
-NO_TURBO=/sys/devices/system/cpu/intel_pstate/no_turbo
-SYSFS_CONF=/etc/sysfs.conf
-SYSFS_LINE="devices/system/cpu/intel_pstate/no_turbo = 1"
+THERMAL_SRC="$HERE/thermal/thermal-conf.xml"
+THERMAL_DST=/etc/thermald/thermal-conf.xml
 MODULE=surface_laptop_se_buttons
+SEARCH_BINDING='o.bind("XF86Search", "Apps", { ipc = "omarchy.dock.apps" })'
 
 do_thermal=1
 do_hotkeys=1
@@ -29,7 +29,7 @@ for arg in "$@"; do
 	--hotkeys-only) do_thermal=0 ;;
 	--force) force=1 ;;
 	-h | --help)
-		sed -n '2,14s/^# \{0,1\}//p' "$0"
+		sed -n '2,15s/^# \{0,1\}//p' "$0"
 		exit 0
 		;;
 	*)
@@ -45,8 +45,8 @@ fi
 
 # Check everything before changing anything.
 [ "$(id -u)" -eq 0 ] || { echo "Please run with sudo: sudo bash $0"; exit 1; }
-command -v apt-get >/dev/null || {
-	echo "This script needs apt (Mint, Ubuntu, Pop!_OS, Debian, LMDE)."
+command -v pacman >/dev/null || {
+	echo "This script needs pacman (Omarchy or another Arch-based system)."
 	exit 1
 }
 product=$(cat /sys/class/dmi/id/product_name 2>/dev/null)
@@ -58,70 +58,95 @@ fi
 
 step() { echo; echo "==> $*"; }
 
-# The headers packages for the kernel in use. Ubuntu and Mint can run either
-# the plain or the HWE kernel, and the headers metapackage has to match the
-# image metapackage (linux-image-generic-hwe-24.04 needs
-# linux-headers-generic-hwe-24.04). The metapackage follows kernel updates, so
-# DKMS can rebuild the driver for each new kernel. It only pulls in headers for
-# the newest kernel, so the running kernel's own headers are added too.
-headers_packages() {
-	local pkg meta=
-	# shellcheck disable=SC2016  # ${...} is dpkg-query's format, not ours
-	pkg=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-image-generic-hwe-*' 2>/dev/null |
-		awk '$1 == "ii" { print $2; exit }')
-	if [ -n "$pkg" ]; then
-		meta="linux-headers-${pkg#linux-image-}"
-	elif dpkg-query -W -f='${db:Status-Abbrev}\n' linux-image-generic 2>/dev/null | grep -q '^ii'; then
-		meta=linux-headers-generic
-	elif dpkg-query -W -f='${db:Status-Abbrev}\n' linux-image-amd64 2>/dev/null | grep -q '^ii'; then
-		meta=linux-headers-amd64
+# The headers package for the running kernel. Arch kernels name their package
+# in a pkgbase file (linux-omarchy, linux, linux-lts, ...). A custom kernel may
+# not have one.
+headers_package() {
+	local base=/usr/lib/modules/$KERNEL/pkgbase
+	if [ -r "$base" ]; then
+		echo "$(cat "$base")-headers"
 	fi
-	# A custom kernel may have no headers package under this name.
-	if apt-cache show "linux-headers-$KERNEL" >/dev/null 2>&1; then
-		echo "linux-headers-$KERNEL"
-	fi
-	echo "$meta"
 }
 
 install_packages() {
-	local packages=
-	[ "$do_thermal" = 1 ] && packages="sysfsutils lm-sensors"
+	local packages=()
+	[ "$do_thermal" = 1 ] && packages+=(thermald lm_sensors)
 	if [ "$do_hotkeys" = 1 ]; then
-		packages="$packages dkms $(headers_packages | tr '\n' ' ')"
+		packages+=(dkms)
+		# shellcheck disable=SC2207  # one package name, or nothing
+		packages+=($(headers_package))
 	fi
-	step "Installing packages:" $packages
-	# A broken third-party repo shouldn't stop the setup, so only warn.
-	apt-get update || echo "Warning: apt-get update reported errors. Carrying on."
-	# shellcheck disable=SC2086  # the list is meant to be split into words
-	apt-get install -y $packages
+	step "Installing packages: ${packages[*]}"
+	pacman -S --needed --noconfirm "${packages[@]}"
 }
 
-# Turbo boost off now, and at every boot through sysfsutils, which applies
-# /etc/sysfs.conf during startup.
+# thermald runs on Omarchy already, but this laptop's firmware gives it no trip
+# points, so it only acts near 105 C. The firmware cuts the power at about
+# 86-88 C. The config sets thermald's own limit at 75 C.
 thermal_fix() {
-	step "Thermal fix: turning turbo boost off"
-	if [ ! -w "$NO_TURBO" ]; then
-		echo "$NO_TURBO not found. intel_pstate isn't active, so turbo can't be turned off this way."
-		return 1
-	fi
-	command -v systool >/dev/null || {
-		echo "sysfsutils isn't installed, so the setting wouldn't survive a reboot."
+	step "Thermal fix: setting a 75 C limit in thermald"
+	command -v thermald >/dev/null || {
+		echo "thermald isn't installed."
 		return 1
 	}
-	# Replace any existing no_turbo line with ours.
-	if [ -f "$SYSFS_CONF" ]; then
-		sed -i '/intel_pstate\/no_turbo/d' "$SYSFS_CONF" || return 1
+	if [ -f "$THERMAL_DST" ] && ! cmp -s "$THERMAL_SRC" "$THERMAL_DST"; then
+		local backup
+		backup="$THERMAL_DST.bak.$(date +%s)"
+		cp "$THERMAL_DST" "$backup" || return 1
+		echo "Kept your existing config as $backup."
 	fi
-	echo "$SYSFS_LINE" >> "$SYSFS_CONF" || return 1
-	systemctl enable sysfsutils >/dev/null 2>&1 || true
-	echo 1 > "$NO_TURBO" || return 1
-	[ "$(cat "$NO_TURBO")" = 1 ] || { echo "Turbo is still on after writing to $NO_TURBO."; return 1; }
-	echo "Turbo boost is off, and stays off after a reboot ($SYSFS_CONF)."
+	install -D -m 644 "$THERMAL_SRC" "$THERMAL_DST" || return 1
+	systemctl enable thermald >/dev/null 2>&1 || true
+	systemctl restart thermald || return 1
+	sleep 2
+	systemctl is-active --quiet thermald || {
+		echo "thermald didn't stay running. Check: journalctl -u thermald -b"
+		return 1
+	}
+	echo "thermald is running with the 75 C limit ($THERMAL_DST)."
+}
+
+# The user who ran sudo (or pkexec), whose Hyprland config gets the binding.
+invoking_user() {
+	if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != root ]; then
+		echo "$SUDO_USER"
+	elif [ -n "$PKEXEC_UID" ] && [ "$PKEXEC_UID" != 0 ]; then
+		id -un "$PKEXEC_UID"
+	fi
+}
+
+# The Search key already reaches Hyprland as XF86Search, but Omarchy binds
+# nothing to it. Hyprland reloads its config when the file is saved. $1 is the
+# user's bindings.lua.
+bind_search_key() {
+	local file=$1 user
+	if [ ! -f "$file" ]; then
+		echo "No $file, so the Search key was left unbound."
+		return 0
+	fi
+	if grep -q 'XF86Search' "$file"; then
+		echo "The Search key is already bound in $file."
+		return 0
+	fi
+	user=$(stat -c %U "$file")
+	# Written as the file's owner, so root never owns anything in their home.
+	printf '\n-- Surface Laptop SE Search key opens the app launcher.\n%s\n' "$SEARCH_BINDING" |
+		runuser -u "$user" -- tee -a "$file" >/dev/null || return 1
+	echo "Bound the Search key to the app launcher in $file."
 }
 
 hotkeys_fix() {
 	step "Hotkeys: installing the $MODULE driver with DKMS"
-	bash "$HERE/hotkeys/install.sh"
+	bash "$HERE/hotkeys/install.sh" || return 1
+	local user home
+	user=$(invoking_user)
+	if [ -z "$user" ]; then
+		echo "Couldn't tell which user ran this, so the Search key was left unbound."
+		return 0
+	fi
+	home=$(getent passwd "$user" | cut -d: -f6)
+	bind_search_key "$home/.config/hypr/bindings.lua" ||
+		echo "Warning: couldn't bind the Search key. The other keys still work."
 }
 
 thermal_result=skipped
@@ -129,7 +154,8 @@ hotkeys_result=skipped
 
 if ! install_packages; then
 	echo
-	echo "Package installation failed. Fix the apt error above and run this again."
+	echo "Package installation failed. If pacman couldn't download a package, run"
+	echo "'omarchy update', reboot, and run this again."
 	echo "Trying the steps anyway, in case what they need is already installed."
 fi
 if [ "$do_thermal" = 1 ]; then
@@ -141,17 +167,15 @@ fi
 
 step "Summary"
 case "$thermal_result" in
-ok) echo "Thermal fix: done. Turbo boost is off (no_turbo = $(cat "$NO_TURBO"))." ;;
+ok) echo "Thermal fix: done. thermald throttles the laptop at 75 C." ;;
 FAILED) echo "Thermal fix: FAILED. See the messages above." ;;
 skipped) echo "Thermal fix: skipped." ;;
 esac
 case "$hotkeys_result" in
-ok) echo "Hotkeys:     done. Volume, brightness and power keys work now." ;;
+ok) echo "Hotkeys:     done. Volume, brightness, power and Search keys work now." ;;
 FAILED)
 	if dkms status "$MODULE" 2>/dev/null | grep -q installed; then
-		echo "Hotkeys:     the driver is installed but NOT LOADED yet. Follow the steps above"
-		echo "             (with Secure Boot on: enrol the key, then reboot). You don't need to"
-		echo "             run this again afterwards; the driver loads by itself at boot."
+		echo "Hotkeys:     the driver is installed but NOT LOADED yet. Follow the steps above."
 	else
 		echo "Hotkeys:     FAILED. See the messages above."
 	fi
