@@ -55,6 +55,16 @@ graphics chip) on Omarchy:
 | CPU temperature | 86–88 °C at the end | 84–86 °C at the end | Held at 74–76 °C, peak 78 °C |
 | CPU speed under load | about 1890 MHz | 1094 MHz | about 1400 MHz |
 
+With the `thermald` limit, longer runs of the same test held too:
+
+| Run | Result | CPU temperature | CPU speed | Power limit |
+|---|---|---|---|---|
+| 1 hour | Ran the full 60 minutes | 74.9 °C average, peak 78 °C | about 1370 MHz | about 6.0 W |
+| 2 hours | Ran the full 120 minutes | 74.9 °C average, peak 78 °C | about 1330 MHz | about 5.8 W |
+
+The temperature didn't drift: every half hour of the two-hour run averaged
+74.9–75.0 °C, and the board sensors peaked at 67 °C.
+
 Turning turbo boost off, which an earlier version of this repo did, isn't
 enough: it slows the CPU cores but not the graphics chip in the same package.
 `thermald` lowers the power limit of the whole package instead (from 10 W to
