@@ -1,226 +1,291 @@
 #!/bin/bash
-# Install (or upgrade) the Surface Laptop SE hotkey driver with DKMS.
-# Usage: sudo bash setup.sh (from the repo root), or sudo bash hotkeys/install.sh
-# if dkms and the kernel headers are already installed.
+# Install, upgrade, or uninstall the Surface Laptop SE EC hotkey DKMS driver
+# (surface_laptop_se_buttons) on Omarchy / Arch Linux.
 #
-# The new version is built before anything is removed. If you are upgrading
-# from a different version and the build fails, the driver you have installed
-# is left alone. If you are reinstalling the same version, that version has to
-# be removed first so it rebuilds cleanly, so a failed build leaves you
-# without it.
-set -e
+# Usage:
+#   sudo bash hotkeys/install.sh [--dry-run] [--uninstall] [-h|--help]
+#
+# Exit codes:
+#   0  Installed (or uninstalled, or dry-run succeeded)
+#   1  Error
+#   2  Skipped cleanly because Secure Boot kernel lockdown is active
+#      (linux-omarchy rejects locally built DKMS modules under lockdown=integrity)
+set -euo pipefail
+
 N=surface_laptop_se_buttons
 SRC="$(dirname "$(readlink -f "$0")")/dkms"
 V=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' "$SRC/dkms.conf")
 KERNEL=$(uname -r)
+MODLOAD_CONF=/etc/modules-load.d/surface-laptop-se-buttons.conf
 
-# Print the command that installs headers for the running kernel, or nothing
-# if the kernel's package can't be identified. Arch kernels name their package
-# in a pkgbase file (linux-omarchy, linux, linux-lts, ...).
-headers_hint() {
-	local base=/usr/lib/modules/$KERNEL/pkgbase
+DRY_RUN=0
+UNINSTALL=0
+
+usage() {
+	cat <<'EOF'
+Usage: hotkeys/install.sh [OPTIONS]
+
+Install, upgrade, or uninstall the surface_laptop_se_buttons DKMS driver
+(enables physical Volume, Brightness, and EC Power keys on Surface Laptop SE).
+
+Options:
+  --dry-run     Print what would be done without modifying the system (no root needed)
+  --uninstall   Unload and remove the DKMS driver and modules-load drop-in
+  -h, --help    Show this help message
+
+Exit codes:
+  0  Success
+  1  Error
+  2  Skipped cleanly because kernel lockdown (Secure Boot) blocks DKMS modules
+EOF
+}
+
+for arg in "$@"; do
+	case "$arg" in
+	--dry-run) DRY_RUN=1 ;;
+	--uninstall) UNINSTALL=1 ;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	*)
+		echo "Unknown option: $arg (try --help)" >&2
+		exit 1
+		;;
+	esac
+done
+
+is_lockdown_active() {
+	if [ -r /sys/kernel/security/lockdown ] &&
+		grep -qE '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null; then
+		return 0
+	fi
+	if [ -r /proc/cmdline ] &&
+		grep -qE '(^| )lockdown=(integrity|confidentiality)( |$)' /proc/cmdline 2>/dev/null; then
+		return 0
+	fi
+	return 1
+}
+
+headers_package() {
+	local base="/usr/lib/modules/$KERNEL/pkgbase"
 	if [ -r "$base" ]; then
-		echo "sudo pacman -S --needed $(cat "$base")-headers"
+		printf '%s-headers\n' "$(cat "$base")"
 	fi
 }
 
-# Check everything before changing anything.
-[ "$(id -u)" -eq 0 ] || { echo "Run with sudo."; exit 1; }
-[ -n "$V" ] || { echo "Could not read PACKAGE_VERSION from $SRC/dkms.conf."; exit 1; }
-command -v dkms >/dev/null || { echo "Install dkms and kernel headers first (setup.sh does this for you)."; exit 1; }
-# After a kernel update, pacman removes the running kernel's modules.
-[ -d "/lib/modules/$KERNEL" ] || {
-	echo "The running kernel ($KERNEL) is no longer installed, most likely because of a"
-	echo "kernel update. Reboot, then run this again."
-	exit 1
-}
-KBUILD="/lib/modules/$KERNEL/build"
-[ -d "$KBUILD" ] || {
-	echo "No kernel headers for the running kernel ($KERNEL): $KBUILD is missing."
-	hint=$(headers_hint)
-	if [ -n "$hint" ]; then
-		echo "Install them with: $hint"
-		echo "If that installs headers for a newer kernel, run 'omarchy update' and reboot first."
-	else
-		echo "Install the headers package that matches your kernel."
-	fi
-	echo "Then run this again."
-	exit 1
-}
-
-# Every version of this driver that DKMS or /usr/src knows about.
-# dkms status prints "name/version, kernel, arch: state" (DKMS 3) or
-# "name, version, kernel, arch: state" (DKMS 2). Either way, take the version.
-dkms_status=$(dkms status 2>/dev/null || true)
-old_versions=$(
+list_dkms_versions() {
+	local dkms_status
+	dkms_status=$(dkms status 2>/dev/null || true)
 	{
 		echo "$dkms_status" | sed -n -E "s#^$N(/|, )([^,:]+).*#\2#p"
-		for old in /usr/src/$N-*; do
-			[ -d "$old" ] && echo "${old##*/$N-}"
+		for d in /usr/src/"$N"-* /usr/src/surface-laptop-se-buttons-*; do
+			[ -d "$d" ] || continue
+			local bn
+			bn=$(basename "$d")
+			bn=${bn#"$N"-}
+			bn=${bn#surface-laptop-se-buttons-}
+			echo "$bn"
 		done
 	} | sort -u
-)
-# Only the versions DKMS reports as installed for the running kernel are a
-# driver you can actually use. The rest may just be added or built.
+}
+
+do_uninstall() {
+	if [ "$DRY_RUN" -eq 1 ]; then
+		echo "[dry-run] Would unload $N if loaded"
+		echo "[dry-run] Would remove $MODLOAD_CONF"
+		echo "[dry-run] Would run dkms remove for any installed $N versions and clean /usr/src/${N}-*"
+		exit 0
+	fi
+
+	[ "$(id -u)" -eq 0 ] || {
+		echo "Run with sudo to uninstall $N." >&2
+		exit 1
+	}
+
+	if lsmod | grep -q "^${N} "; then
+		modprobe -r "$N" || true
+	fi
+
+	rm -f "$MODLOAD_CONF"
+
+	if command -v dkms >/dev/null 2>&1; then
+		local ver
+		while IFS= read -r ver; do
+			[ -n "$ver" ] || continue
+			dkms remove -m "$N" -v "$ver" --all 2>/dev/null || true
+		done < <(list_dkms_versions)
+	fi
+
+	rm -rf /usr/src/"$N"-* /usr/src/surface-laptop-se-buttons-*
+	echo ">>> Uninstalled $N (if present) and removed $MODLOAD_CONF."
+	exit 0
+}
+
+if [ "$UNINSTALL" -eq 1 ]; then
+	do_uninstall
+fi
+
+# Check Secure Boot / kernel lockdown before doing any work.
+# Under Omarchy Secure Boot (systemd-boot + linux-omarchy + lockdown=integrity),
+# CONFIG_INTEGRITY_MACHINE_KEYRING (MOK) is disabled and locally built DKMS
+# modules are always rejected by the kernel. Exit 2 so setup-system.sh treats
+# this as a clean skip and lets setup-user.sh configure fallback Hyprland keys.
+if is_lockdown_active; then
+	cat <<'EOF'
+==> Hotkeys (DKMS): skipped — Secure Boot kernel lockdown (lockdown=integrity) is active.
+    linux-omarchy rejects locally built DKMS modules while Secure Boot lockdown is enabled
+    (mokutil/MOK is not supported on systemd-boot + linux-omarchy).
+    - Keeping Secure Boot ON (required for Fortnite / Easy Anti-Cheat):
+      Fallback volume/brightness shortcuts + XF86Search will be configured in Hyprland instead.
+    - Want native physical Volume/Brightness keys today (without Fortnite/EAC)?
+      Disable Secure Boot in UEFI and run 'omarchy setup security' ("Turn off Secure Boot"),
+      then re-run './setup.sh --hotkeys-only'. See README.md for details.
+EOF
+	exit 2
+fi
+
+[ -n "$V" ] || {
+	echo "Could not read PACKAGE_VERSION from $SRC/dkms.conf." >&2
+	exit 1
+}
+
+if [ "$DRY_RUN" -eq 1 ]; then
+	hdr=$(headers_package || true)
+	echo "[dry-run] Kernel lockdown is OFF; would install $N $V via DKMS for kernel $KERNEL"
+	echo "[dry-run] Would ensure packages installed: dkms${hdr:+ $hdr}"
+	echo "[dry-run] Would stage /usr/src/$N-$V, run dkms add/build/install, write $MODLOAD_CONF, and modprobe $N"
+	exit 0
+fi
+
+[ "$(id -u)" -eq 0 ] || {
+	echo "Run with sudo." >&2
+	exit 1
+}
+
+# After a kernel update, pacman removes the running kernel's modules.
+[ -d "/lib/modules/$KERNEL" ] || {
+	echo "The running kernel ($KERNEL) is no longer installed (likely after a kernel update)." >&2
+	echo "Reboot into the updated kernel, then run this again." >&2
+	exit 1
+}
+
+# Ensure dkms and matching kernel headers are installed on Arch/Omarchy.
+if command -v pacman >/dev/null 2>&1; then
+	pkgs_needed=()
+	pacman -Q dkms >/dev/null 2>&1 || pkgs_needed+=(dkms)
+	hdr=$(headers_package || true)
+	if [ -n "$hdr" ] && ! pacman -Q "$hdr" >/dev/null 2>&1; then
+		pkgs_needed+=("$hdr")
+	fi
+	if [ "${#pkgs_needed[@]}" -gt 0 ]; then
+		echo "==> Installing required packages: ${pkgs_needed[*]}"
+		pacman -S --needed --noconfirm "${pkgs_needed[@]}"
+	fi
+fi
+
+command -v dkms >/dev/null 2>&1 || {
+	echo "dkms is not installed. Install it with: omarchy pkg add dkms" >&2
+	exit 1
+}
+
+KBUILD="/lib/modules/$KERNEL/build"
+[ -d "$KBUILD" ] || {
+	hdr=$(headers_package || true)
+	echo "No kernel headers for the running kernel ($KERNEL): $KBUILD is missing." >&2
+	if [ -n "$hdr" ]; then
+		echo "Install them with: sudo pacman -S --needed $hdr (or run 'omarchy update' and reboot)." >&2
+	fi
+	exit 1
+}
+
+# Enumerate all currently registered/staged versions of this module.
+dkms_status=$(dkms status 2>/dev/null || true)
+old_versions=$(list_dkms_versions)
 installed_here=$(
 	echo "$dkms_status" |
 		sed -n -E "s#^$N(/|, )([^,:]+), ([^,:]+), [^:]*: installed.*#\2 \3#p" |
 		while read -r ver kern; do
-			if [ "$kern" = "$KERNEL" ]; then
-				echo "$ver"
-			fi
+			[ "$kern" = "$KERNEL" ] && echo "$ver"
 		done
 )
+
 same_registered=0
 v_was_installed=0
-others=
-others_installed=
+others=()
+others_installed=()
+
 for ov in $old_versions; do
 	if [ "$ov" = "$V" ]; then
 		same_registered=1
 	else
-		others="$others $ov"
+		others+=("$ov")
 	fi
 done
 for iv in $installed_here; do
 	if [ "$iv" = "$V" ]; then
 		v_was_installed=1
 	else
-		others_installed="$others_installed $iv"
+		others_installed+=("$iv")
 	fi
 done
 
-# 1. Stage and build the new version. Other versions stay installed for now.
-if [ "$same_registered" = 1 ]; then
-	echo "==> Version $V is already registered. Removing just that version so it rebuilds cleanly..."
-	dkms remove -m $N -v "$V" --all 2>/dev/null || true
+# 1. Stage and build the new version before removing older versions.
+if [ "$same_registered" -eq 1 ]; then
+	echo "==> Version $V is already registered; removing it to rebuild cleanly..."
+	dkms remove -m "$N" -v "$V" --all 2>/dev/null || true
 fi
-mkdir -p /usr/src/$N-$V
-cp "$SRC"/{surface_laptop_se_buttons.c,Makefile,dkms.conf} /usr/src/$N-$V/
-dkms add -m $N -v "$V"
+
+mkdir -p "/usr/src/$N-$V"
+cp "$SRC"/{surface_laptop_se_buttons.c,Makefile,dkms.conf} "/usr/src/$N-$V/"
+dkms add -m "$N" -v "$V"
+
 rc=0
-dkms build -m $N -v "$V" || rc=$?
+dkms build -m "$N" -v "$V" || rc=$?
 if [ "$rc" -ne 0 ]; then
-	echo
-	log=/var/lib/dkms/$N/$V/build/make.log
-	if [ "$rc" != 77 ] && [ -f "$log" ]; then
-		echo "Last lines of $log:"
-		tail -n 20 "$log"
-		echo
+	log="/var/lib/dkms/$N/$V/build/make.log"
+	if [ "$rc" -ne 77 ] && [ -f "$log" ]; then
+		echo "Last lines of $log:" >&2
+		tail -n 20 "$log" >&2
 	fi
-	# Put things back the way they were: don't leave the failed version registered.
-	dkms remove -m $N -v "$V" --all 2>/dev/null || true
+	dkms remove -m "$N" -v "$V" --all 2>/dev/null || true
 	rm -rf "/usr/src/$N-$V"
-	if [ "$rc" = 77 ]; then
-		# DKMS exits 77 when BUILD_EXCLUSIVE_KERNEL_MIN skips this kernel.
-		echo "Kernel $KERNEL is older than 6.7, which this driver doesn't support. Nothing was built."
-	elif [ -n "$others_installed" ]; then
-		echo "Build failed; your existing driver is still installed."
-	elif [ "$same_registered" = 1 ] && [ "$v_was_installed" = 1 ]; then
-		echo "Build failed. Version $V had to be removed to rebuild it, so no driver is installed now."
-		echo "A module that is already loaded keeps working until you reboot."
+	if [ "$rc" -eq 77 ]; then
+		echo "Kernel $KERNEL is older than 6.7, which this driver doesn't support." >&2
+	elif [ "${#others_installed[@]}" -gt 0 ]; then
+		echo "Build failed; your existing driver version remains installed." >&2
+	elif [ "$same_registered" -eq 1 ] && [ "$v_was_installed" -eq 1 ]; then
+		echo "Build failed after removing $V for rebuild; no driver is installed now." >&2
 	else
-		echo "Build failed; nothing was installed."
+		echo "Build failed; nothing was installed." >&2
 	fi
 	exit 1
 fi
 
-# 2. The build worked. Now remove the other versions and switch over.
-for ov in $others; do
-	dkms remove -m $N -v "$ov" --all 2>/dev/null || true
+# 2. Build succeeded; remove older versions and install the new one.
+for ov in "${others[@]}"; do
+	dkms remove -m "$N" -v "$ov" --all 2>/dev/null || true
 	rm -rf "/usr/src/$N-$ov"
 done
-if ! dkms install -m $N -v "$V"; then
-	echo
-	echo "dkms install failed. No driver is installed now."
-	if [ -n "$others" ]; then
-		echo "The older version(s) (${others# }) were already removed."
-	fi
-	echo "A module that is already loaded keeps working until you reboot."
-	echo "To recover, fix the error above and run this again: sudo bash setup.sh --hotkeys-only"
-	if [ -n "$others" ]; then
-		echo "(To go back to an earlier version, run install.sh from that version of this repo.)"
-	fi
-	exit 1
-fi
-rmmod $N 2>/dev/null || true
 
-# Reads the value of mok_certificate from the DKMS framework config. The last
-# assignment wins. A quoted value ends at its closing quote, and an unquoted
-# one at the first whitespace, so trailing comments and spaces never get in.
-read_mok_certificate() {
-	local line v last=
-	while IFS= read -r line; do
-		if [[ $line =~ ^[[:space:]]*mok_certificate=[[:space:]]*(.*)$ ]]; then
-			v=${BASH_REMATCH[1]}
-			if [[ $v =~ ^\"([^\"]*)\" ]]; then
-				v=${BASH_REMATCH[1]}
-			elif [[ $v =~ ^\'([^\']*)\' ]]; then
-				v=${BASH_REMATCH[1]}
-			else
-				v=${v%%[[:space:]]*}
-			fi
-			last=$v
-		fi
-	done < <(cat /etc/dkms/framework.conf /etc/dkms/framework.conf.d/*.conf 2>/dev/null)
-	echo "$last"
-}
-
-if ! modprobe $N; then
-	if command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'; then
-		# Which certificate does DKMS sign with? A mok_certificate set in
-		# /etc/dkms/framework.conf (or framework.conf.d) wins. The ${kernelver}
-		# placeholder DKMS allows in it is replaced here.
-		mok=$(read_mok_certificate)
-		mok=${mok//'${kernelver}'/$KERNEL}
-		mok=${mok//'$kernelver'/$KERNEL}
-		if [ -z "$mok" ] || [ ! -f "$mok" ]; then
-			mok=
-			for k in /var/lib/shim-signed/mok/MOK.der /var/lib/dkms/mok.pub; do
-				[ -f "$k" ] && { mok=$k; break; }
-			done
-		fi
-		echo
-		echo ">>> $N $V is built and installed, but it isn't loaded."
-		if [ -z "$mok" ]; then
-			echo "    Secure Boot is on, but no DKMS signing key was found (looked in"
-			echo "    /etc/dkms/framework.conf, /var/lib/shim-signed/mok/ and /var/lib/dkms/)."
-			echo "    See \"With Secure Boot on\" in the README."
-			exit 1
-		fi
-		# Read what mokutil says instead of its exit code: the exit code of
-		# --test-key differs between mokutil versions and distro patches.
-		out=$(mokutil --test-key "$mok" 2>&1 || true)
-		case "$out" in
-		*"is already enrolled"*)
-			echo "    Secure Boot is on, but $mok is already enrolled,"
-			echo "    so the key isn't what's blocking it. Look at: dmesg | tail"
-			;;
-		*"is not enrolled"*)
-			echo "    Secure Boot is on and $mok isn't enrolled yet."
-			echo "    Run this, set a one-time password when asked, and reboot:"
-			echo "      sudo mokutil --import $mok"
-			echo "    On the blue MOK Manager screen choose Enroll MOK -> Continue -> Yes,"
-			echo "    then enter that password. See \"With Secure Boot on\" in the README."
-			;;
-		*"enrollment request"*)
-			echo "    A request to enrol $mok is already queued."
-			echo "    Reboot, and on the blue MOK Manager screen choose"
-			echo "    Enroll MOK -> Continue -> Yes, then enter the password you set."
-			;;
-		*)
-			echo "    Secure Boot is on, but I couldn't tell whether $mok is enrolled."
-			echo "    mokutil --test-key said:"
-			echo "$out" | sed 's/^/      /'
-			;;
-		esac
-		exit 1
-	fi
-	echo "modprobe $N failed. Check: dmesg | tail"
+if ! dkms install -m "$N" -v "$V"; then
+	echo "dkms install failed. Re-run after resolving the error above." >&2
 	exit 1
 fi
 
-dkms status $N
+# Ensure module auto-loads cleanly on every boot.
+install -D -m 0644 /dev/stdin "$MODLOAD_CONF" <<EOF
+# Surface Laptop SE EC volume/brightness/power hotkey driver
+$N
+EOF
+
+rmmod "$N" 2>/dev/null || true
+if ! modprobe "$N"; then
+	echo "modprobe $N failed. Check: journalctl -b -k | tail -n 30" >&2
+	exit 1
+fi
+
+dkms status "$N"
 grep -E 'N: Name="Surface Laptop SE' /proc/bus/input/devices ||
-	echo "Warning: the module loaded but no Surface Laptop SE input device appeared. Is this a Surface Laptop SE? Check: dmesg | grep -i $N"
-echo ">>> Installed $N $V. It loads at boot and rebuilds on kernel updates."
+	echo "Warning: $N loaded but no Surface Laptop SE input device appeared. Check: journalctl -b -k | grep -i $N"
+echo ">>> Installed $N $V ($MODLOAD_CONF). Rebuilds automatically on kernel updates."

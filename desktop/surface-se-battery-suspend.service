@@ -1,0 +1,16 @@
+[Unit]
+Description=Surface Laptop SE battery-only idle auto-suspend (hypridle)
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+ConditionPathExists=/usr/bin/hypridle
+ConditionPathExists=%h/.config/hypr/surface-se-battery-suspend.conf
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hypridle -c %h/.config/hypr/surface-se-battery-suspend.conf
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
