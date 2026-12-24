@@ -341,9 +341,24 @@ rollback_mask_browser_prewarm() {
 }
 
 apply_looknfeel() {
-	step "Hyprland looknfeel.lua (compact 11.6\" gaps & 1px border)"
-	local body
-	body=$(cat <<'EOF'
+	step "Hyprland looknfeel.lua (compact 11.6\" gaps/border + workspace slide animation)"
+	local parts=()
+	local has_external_gaps=0
+	local has_external_ws_anim=0
+
+	if [[ -f "$LOOKNFEEL_FILE" ]]; then
+		local outside
+		outside=$(remove_marker_block_to_stdout "$LOOKNFEEL_FILE" | sed 's/--.*//')
+		if grep -qE 'gaps_in[[:space:]]*=[[:space:]]*3([[:space:],}]|$)' <<<"$outside"; then
+			has_external_gaps=1
+		fi
+		if grep -qE 'leaf[[:space:]]*=[[:space:]]*"workspaces"' <<<"$outside"; then
+			has_external_ws_anim=1
+		fi
+	fi
+
+	if [[ "$has_external_gaps" -eq 0 ]]; then
+		parts+=("$(cat <<'EOF'
 hl.config({
   general = {
     gaps_in = 3,
@@ -352,13 +367,25 @@ hl.config({
   },
 })
 EOF
-)
-	apply_lua_block "$LOOKNFEEL_FILE" "gaps_in=3, gaps_out=4, border_size=1" "$body" '^[[:space:]]*gaps_in[[:space:]]*=[[:space:]]*3([[:space:],]|$)'
+)")
+	fi
+	if [[ "$has_external_ws_anim" -eq 0 ]]; then
+		parts+=('hl.animation({ leaf = "workspaces", enabled = true, speed = 3, bezier = "easeOutQuint", style = "slide" })')
+	fi
+
+	if [[ "${#parts[@]}" -eq 0 ]]; then
+		log "  ok: gaps/border and workspace slide animation already configured in $LOOKNFEEL_FILE"
+		return 0
+	fi
+
+	local body
+	body=$(printf '%s\n' "${parts[@]}")
+	apply_lua_block "$LOOKNFEEL_FILE" "gaps_in=3, gaps_out=4, border_size=1 + workspace slide animation" "$body"
 }
 
 apply_input() {
-	step "Hyprland input.lua (touchpad natural scrolling + reversed 3-finger workspace swipe)"
-	local lines=()
+	step "Hyprland input.lua (touchpad natural scrolling + 1:1 3-finger workspace swipe)"
+	local parts=()
 	local has_external_natural=0
 	local has_external_swipe=0
 
@@ -368,31 +395,56 @@ apply_input() {
 		if grep -qE 'natural_scroll[[:space:]]*=[[:space:]]*true([[:space:],}]|$)' <<<"$outside"; then
 			has_external_natural=1
 		fi
-		if grep -qE 'hl\.gesture\([^)]*fingers[[:space:]]*=[[:space:]]*3[^)]*direction[[:space:]]*=[[:space:]]*"(left|right)"' <<<"$outside"; then
+		if grep -qE 'hl\.gesture\([^)]*fingers[[:space:]]*=[[:space:]]*3[^)]*direction[[:space:]]*=[[:space:]]*"(horizontal|left|right)"' <<<"$outside"; then
 			has_external_swipe=1
 		fi
 	fi
 
-	if [[ "$has_external_natural" -eq 0 ]]; then
-		lines+=('hl.config({ input = { touchpad = { natural_scroll = true } } })')
-	fi
-	if [[ "$has_external_swipe" -eq 0 ]]; then
-		lines+=(
-			'hl.gesture({ fingers = 3, direction = "left", action = "unset" })'
-			'hl.gesture({ fingers = 3, direction = "right", action = "unset" })'
-			'hl.gesture({ fingers = 3, direction = "left", action = function() hl.dispatch(hl.dsp.focus({ workspace = "r+1" })) end })'
-			'hl.gesture({ fingers = 3, direction = "right", action = function() hl.dispatch(hl.dsp.focus({ workspace = "r-1" })) end })'
-		)
+	if [[ "$has_external_natural" -eq 0 && "$has_external_swipe" -eq 0 ]]; then
+		parts+=("$(cat <<'EOF'
+hl.config({
+  input = { touchpad = { natural_scroll = true } },
+  gestures = {
+    workspace_swipe_invert = true,
+    workspace_swipe_distance = 240,
+    workspace_swipe_cancel_ratio = 0.5,
+    workspace_swipe_create_new = true,
+    workspace_swipe_use_r = true,
+  },
+})
+hl.gesture({ fingers = 3, direction = "left", action = "unset" })
+hl.gesture({ fingers = 3, direction = "right", action = "unset" })
+hl.gesture({ fingers = 3, direction = "horizontal", action = "workspace" })
+EOF
+)")
+	elif [[ "$has_external_natural" -eq 0 ]]; then
+		parts+=('hl.config({ input = { touchpad = { natural_scroll = true } } })')
+	elif [[ "$has_external_swipe" -eq 0 ]]; then
+		parts+=("$(cat <<'EOF'
+hl.config({
+  gestures = {
+    workspace_swipe_invert = true,
+    workspace_swipe_distance = 240,
+    workspace_swipe_cancel_ratio = 0.5,
+    workspace_swipe_create_new = true,
+    workspace_swipe_use_r = true,
+  },
+})
+hl.gesture({ fingers = 3, direction = "left", action = "unset" })
+hl.gesture({ fingers = 3, direction = "right", action = "unset" })
+hl.gesture({ fingers = 3, direction = "horizontal", action = "workspace" })
+EOF
+)")
 	fi
 
-	if [[ "${#lines[@]}" -eq 0 ]]; then
+	if [[ "${#parts[@]}" -eq 0 ]]; then
 		log "  ok: touchpad natural_scroll and 3-finger workspace swipe already configured in $INPUT_FILE"
 		return 0
 	fi
 
 	local body
-	body=$(printf '%s\n' "${lines[@]}")
-	apply_lua_block "$INPUT_FILE" "touchpad natural_scroll + macOS-style 3-finger workspace swipe" "$body"
+	body=$(printf '%s\n' "${parts[@]}")
+	apply_lua_block "$INPUT_FILE" "touchpad natural_scroll + 1:1 macOS-style 3-finger workspace swipe" "$body"
 }
 
 apply_bindings() {
@@ -642,7 +694,7 @@ if [[ "$rollback" -eq 1 ]]; then
 	fi
 
 	step "Rolling back Surface Laptop SE desktop setup (user-space)"
-	rollback_lua_block "$LOOKNFEEL_FILE" "gaps/border"
+	rollback_lua_block "$LOOKNFEEL_FILE" "gaps/border + workspace slide animation"
 	rollback_lua_block "$INPUT_FILE" "touchpad natural_scroll + 3-finger workspace swipe"
 	rollback_lua_block "$BINDINGS_FILE" "XF86Search + fallback bindings"
 	rollback_foot_padding
