@@ -252,17 +252,17 @@ apply_monitor_scaling() {
 }
 
 apply_clock_format() {
-	step "Bar clock format (compact weekday for 1366px width)"
+	step "Bar clock format (compact 12-hour weekday for 1366px width)"
 	if ! omarchy_available; then
 		log "  skip: omarchy CLI not found"
 		return 0
 	fi
 	if [[ "$dry_run" -eq 1 ]]; then
-		dry 'Would run: omarchy bar set omarchy.clock format "ddd HH:mm"'
+		dry 'Would run: omarchy bar set omarchy.clock format "ddd h:mm AP"'
 		return 0
 	fi
-	omarchy bar set omarchy.clock format "ddd HH:mm"
-	log '  applied: omarchy.clock format = "ddd HH:mm"'
+	omarchy bar set omarchy.clock format "ddd h:mm AP"
+	log '  applied: omarchy.clock format = "ddd h:mm AP"'
 }
 
 rollback_clock_format() {
@@ -357,19 +357,42 @@ EOF
 }
 
 apply_input() {
-	step "Hyprland input.lua (touchpad natural scrolling)"
+	step "Hyprland input.lua (touchpad natural scrolling + reversed 3-finger workspace swipe)"
+	local lines=()
+	local has_external_natural=0
+	local has_external_swipe=0
+
+	if [[ -f "$INPUT_FILE" ]]; then
+		local outside
+		outside=$(remove_marker_block_to_stdout "$INPUT_FILE" | sed 's/--.*//')
+		if grep -qE 'natural_scroll[[:space:]]*=[[:space:]]*true([[:space:],}]|$)' <<<"$outside"; then
+			has_external_natural=1
+		fi
+		if grep -qE 'hl\.gesture\([^)]*fingers[[:space:]]*=[[:space:]]*3[^)]*direction[[:space:]]*=[[:space:]]*"(left|right)"' <<<"$outside"; then
+			has_external_swipe=1
+		fi
+	fi
+
+	if [[ "$has_external_natural" -eq 0 ]]; then
+		lines+=('hl.config({ input = { touchpad = { natural_scroll = true } } })')
+	fi
+	if [[ "$has_external_swipe" -eq 0 ]]; then
+		lines+=(
+			'hl.gesture({ fingers = 3, direction = "left", action = "unset" })'
+			'hl.gesture({ fingers = 3, direction = "right", action = "unset" })'
+			'hl.gesture({ fingers = 3, direction = "left", action = function() hl.dispatch(hl.dsp.focus({ workspace = "r+1" })) end })'
+			'hl.gesture({ fingers = 3, direction = "right", action = function() hl.dispatch(hl.dsp.focus({ workspace = "r-1" })) end })'
+		)
+	fi
+
+	if [[ "${#lines[@]}" -eq 0 ]]; then
+		log "  ok: touchpad natural_scroll and 3-finger workspace swipe already configured in $INPUT_FILE"
+		return 0
+	fi
+
 	local body
-	body=$(cat <<'EOF'
-hl.config({
-  input = {
-    touchpad = {
-      natural_scroll = true,
-    },
-  },
-})
-EOF
-)
-	apply_lua_block "$INPUT_FILE" "touchpad natural_scroll=true" "$body" '^[[:space:]]*natural_scroll[[:space:]]*=[[:space:]]*true([[:space:],]|$)'
+	body=$(printf '%s\n' "${lines[@]}")
+	apply_lua_block "$INPUT_FILE" "touchpad natural_scroll + macOS-style 3-finger workspace swipe" "$body"
 }
 
 apply_bindings() {
@@ -620,7 +643,7 @@ if [[ "$rollback" -eq 1 ]]; then
 
 	step "Rolling back Surface Laptop SE desktop setup (user-space)"
 	rollback_lua_block "$LOOKNFEEL_FILE" "gaps/border"
-	rollback_lua_block "$INPUT_FILE" "touchpad natural_scroll"
+	rollback_lua_block "$INPUT_FILE" "touchpad natural_scroll + 3-finger workspace swipe"
 	rollback_lua_block "$BINDINGS_FILE" "XF86Search + fallback bindings"
 	rollback_foot_padding
 	rollback_vaapi_env
