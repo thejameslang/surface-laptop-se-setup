@@ -16,6 +16,10 @@
 
 set -euo pipefail
 
+# sudo strips OMARCHY_PATH by default, which causes omarchy-i18n (invoked by
+# `omarchy snapshot create`) to print "OMARCHY_PATH: unbound variable".
+export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+
 REPO_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 
 DRY_RUN=0

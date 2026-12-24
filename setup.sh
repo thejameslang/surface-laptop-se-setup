@@ -203,7 +203,7 @@ run_system_layer() {
 	if [ "$DRY_RUN" -eq 1 ] || [ "$(id -u)" -eq 0 ]; then
 		bash "$SYS_SCRIPT" "${sys_args[@]}"
 	else
-		sudo bash "$SYS_SCRIPT" "${sys_args[@]}"
+		sudo env "OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy}" bash "$SYS_SCRIPT" "${sys_args[@]}"
 	fi
 }
 
